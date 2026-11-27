@@ -104,7 +104,8 @@ class ConfiguracaoLojaAdmin(LocalizedAdminMixin, ModelAdmin):
             "description": _("A chave Pix gera o 'copia e cola' com o valor do pedido. "
                              "'Imprimir ao fechar' manda a comanda pra cozinha assim que o cliente fecha o pedido."),
         }),
-        (_("Funcionamento"), {"fields": ("dias_funcionamento", "hora_abertura", "hora_fechamento")}),
+        (_("Funcionamento"), {"fields": ("dias_funcionamento", "hora_abertura", "hora_fechamento",
+                                         "lojista_entrega_ate")}),
         (_("Quentinha do lojista"), {
             "fields": ("quentinha_inclui", "quentinha_saladas"),
             "description": _("O que a quentinha acompanha e quais saladas o lojista escolhe. "

@@ -106,6 +106,13 @@ class ConfiguracaoLoja(models.Model):
         "A quentinha vem com", max_length=120, default="arroz, feijão, farofa e salada",
         help_text="ℹ️ O que acompanha a proteína. Aparece na tela do lojista.",
     )
+    # Depois deste horário não há entregador para os shoppings: o lojista continua
+    # pedindo pelo bot, mas busca no restaurante (e sem taxa de entrega).
+    lojista_entrega_ate = models.TimeField(
+        "Entrega nos shoppings até", null=True, blank=True, default="17:00",
+        help_text="ℹ️ Depois deste horário o pedido do lojista vira retirada na loja, sem taxa "
+                  "de entrega. Deixe vazio para entregar até a loja fechar.",
+    )
     quentinha_saladas = models.ManyToManyField(
         "cardapio.Produto", blank=True, related_name="quentinhas_salada",
         verbose_name="Saladas da quentinha",
@@ -215,6 +222,18 @@ class ConfiguracaoLoja(models.Model):
     @property
     def fechado_lojista(self) -> bool:
         return self._pausa_de_hoje("pausado_lojista")
+
+    @property
+    def entrega_lojista_encerrada(self) -> bool:
+        """Já passou do horário de entrega nos shoppings (o lojista retira na loja)."""
+        limite = self.lojista_entrega_ate
+        if not limite:
+            return False
+        if isinstance(limite, str):        # default ainda não relido do banco
+            from datetime import time as _t
+            h, m = limite.split(":")[:2]
+            limite = _t(int(h), int(m))
+        return timezone.localtime().time() >= limite
 
     def limpar_pausa_vencida(self) -> bool:
         """Apaga a marca do fechamento de ontem, para o painel não mostrar fechado

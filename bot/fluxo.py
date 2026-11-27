@@ -572,7 +572,9 @@ def _resumo_texto(sessao, perfil=None) -> str:
     taxa = _taxa_entrega(sessao, cfg)
     linhas.append("")
     if tipo == Pedido.TipoEntrega.RETIRADA:
-        linhas.append("🏬 *Retirada na loja*")
+        # Para o lojista "na loja" seria a loja dele: diz onde é de verdade.
+        linhas.append("🏬 *Retirada aqui no restaurante*" if _e_lojista(sessao)
+                      else "🏬 *Retirada na loja*")
     elif _e_lojista(sessao):
         loj = sessao.carrinho_json.get("lojista") or {}
         linhas.append("🏬 *Entrega na sua loja*")
@@ -597,6 +599,7 @@ def _tela_resumo_carrinho(sessao, perfil=None) -> list:
     if not (sessao.carrinho_json.get("itens") or []):
         sessao.estado_atual = SessaoBot.Estado.MENU_PRINCIPAL
         return _com_aviso(["Seu carrinho está vazio."], _menu_do_canal(sessao, perfil))
+    aviso_horario = _ajustar_entrega_lojista(sessao, ConfiguracaoLoja.get())
     sessao.estado_atual = SessaoBot.Estado.RESUMO_CARRINHO
     _set_menu(sessao, {})
     # A forma de pagamento entra aqui: o WhatsApp aceita 3 botões, então confirmar e
@@ -614,7 +617,10 @@ def _tela_resumo_carrinho(sessao, perfil=None) -> list:
             {"id": "confirmar", "titulo": "Confirmar pedido"},
             {"id": "corrigir", "titulo": "Corrigir"},
         ]
-    return [botoes(_resumo_texto(sessao, perfil), opcoes)]
+    corpo = _resumo_texto(sessao, perfil)
+    if aviso_horario:
+        corpo = f"{aviso_horario}\n\n{corpo}"
+    return [botoes(corpo, opcoes)]
 
 
 def _tela_corrigir(sessao, perfil=None) -> list:
@@ -937,7 +943,8 @@ def _checkout(sessao, perfil=None):
         linhas.append(f"📅 Encomenda para {pedido.data_agendada.strftime('%d/%m/%Y')}{hora_str}")
         
     if pedido.tipo_entrega == Pedido.TipoEntrega.RETIRADA:
-        linhas.append("🏬 Método: Retirada na loja")
+        linhas.append("🏬 Método: Retirada aqui no restaurante" if pedido.canal == Pedido.Canal.LOJISTA
+                      else "🏬 Método: Retirada na loja")
         linhas.append(f"Produtos: {_moeda(produtos)}")
     else:
         linhas.append("🛵 Método: Entrega em domicílio")
@@ -989,6 +996,18 @@ def _tela_forma_pagamento(sessao, perfil=None) -> list:
 def _iniciar_fechamento(sessao, perfil=None):
     if not sessao.carrinho_json.get("itens"):
         return None, _com_aviso(["Seu carrinho está vazio."], _menu_do_canal(sessao))
+
+    # O lojista viu o resumo às 16:59 com entrega e tocou "Pagar" às 17:01: o pedido
+    # vira retirada, e ele precisa ver isso (e o novo total) antes de pagar.
+    if _e_lojista(sessao):
+        cfg_h = ConfiguracaoLoja.get()
+        antes = sessao.carrinho_json.get("tipo_entrega")
+        _ajustar_entrega_lojista(sessao, cfg_h)
+        if sessao.carrinho_json.get("tipo_entrega") != antes:
+            tela = _tela_resumo_carrinho(sessao, perfil)
+            if sessao.carrinho_json.get("tipo_entrega") == Pedido.TipoEntrega.RETIRADA:
+                tela = _com_aviso([_aviso_retirada_lojista(cfg_h)], tela)
+            return None, tela
 
     # Endereço primeiro, forma de pagamento depois: é a ordem que o cliente espera.
     # O lojista já informou shopping e loja — pedir rua a ele travaria o pedido,
@@ -1472,8 +1491,11 @@ def _core_fluxo(telefone: str, texto: str, nome: str, perfil_id=None) -> dict:
         if not ponto:
             out["mensagens"] = [_ERR_LISTA] + _tela_pontos_lojista(sessao, perfil)
         else:
+            anterior = sessao.carrinho_json.get("lojista") or {}
             sessao.carrinho_json["lojista"] = {"ponto_id": ponto.id, "ponto_nome": ponto.nome,
                                                "loja": ""}
+            if anterior.get("retirada_pelo_horario"):
+                sessao.carrinho_json["lojista"]["retirada_pelo_horario"] = True
             out["mensagens"] = _tela_pedir_loja(sessao, ponto)
         sessao.save()
         return out
@@ -2186,6 +2208,38 @@ def _taxa_entrega(sessao, cfg) -> Decimal:
     return cfg.taxa_entrega
 
 
+def _aviso_retirada_lojista(cfg) -> str:
+    return (f"🕔 A entrega nos shoppings vai até as *{cfg.lojista_entrega_ate:%H:%M}*. "
+            "A partir de agora o pedido fica para *retirar aqui no restaurante* "
+            "(sem taxa de entrega).").replace(":00*", "h*")
+
+
+def _ajustar_entrega_lojista(sessao, cfg) -> str:
+    """Entrega ou retirada do lojista conforme o relógio. Devolve o aviso se mudou.
+
+    Depois do horário (17h) não há entregador para os shoppings: o pedido passa a
+    retirada, sem taxa. No dia seguinte, quem tinha virado retirada por causa do
+    horário volta a receber na loja dele sem precisar escolher o shopping de novo.
+    """
+    if not _e_lojista(sessao):
+        return ""
+    dados = sessao.carrinho_json.get("lojista") or {}
+    tipo = sessao.carrinho_json.get("tipo_entrega")
+    if cfg.entrega_lojista_encerrada:
+        if tipo == Pedido.TipoEntrega.RETIRADA:
+            return ""
+        sessao.carrinho_json["tipo_entrega"] = Pedido.TipoEntrega.RETIRADA
+        dados["retirada_pelo_horario"] = True
+        sessao.carrinho_json["lojista"] = dados
+        return _aviso_retirada_lojista(cfg)
+    if dados.pop("retirada_pelo_horario", None):
+        sessao.carrinho_json["lojista"] = dados
+        sessao.carrinho_json["tipo_entrega"] = Pedido.TipoEntrega.ENTREGA
+        if dados.get("loja"):
+            return f"🛵 Entrega nos shoppings funcionando! Levamos em {dados.get('ponto_nome', '')} · {dados['loja']}."
+    return ""
+
+
 def _tela_pontos_lojista(sessao, perfil=None) -> list:
     """Os shoppings atendidos, para tocar — nada de digitar endereço."""
     from pedidos.models import PontoLojista
@@ -2193,22 +2247,27 @@ def _tela_pontos_lojista(sessao, perfil=None) -> list:
     pontos = list(PontoLojista.objects.filter(ativo=True))
     if not pontos:
         return _tela_tipo_entrega(sessao, perfil)
+    aviso = _ajustar_entrega_lojista(sessao, ConfiguracaoLoja.get())
     sessao.estado_atual = SessaoBot.Estado.ESCOLHENDO_PONTO
     _set_menu(sessao, {f"pt:{p.id}": p.id for p in pontos})
     linhas = [{"id": f"pt:{p.id}", "titulo": p.nome, "descricao": p.endereco} for p in pontos[:10]]
-    return [lista("Em qual shopping fica a sua loja?", "Ver shoppings",
-                  linhas[:9] + [dict(LINHA_VOLTAR)])]
+    corpo = "Em qual shopping fica a sua loja?"
+    if aviso:
+        corpo = f"{aviso}\n\n{corpo}"
+    return [lista(corpo, "Ver shoppings", linhas[:9] + [dict(LINHA_VOLTAR)])]
 
 
 def _tela_pedir_loja(sessao, ponto) -> list:
     """Único ponto digitado do fluxo: sem o nome da loja o entregador não acha o destino."""
     sessao.estado_atual = SessaoBot.Estado.PEDINDO_LOJA
     _set_menu(sessao, {})
+    retirada = sessao.carrinho_json.get("tipo_entrega") == Pedido.TipoEntrega.RETIRADA
+    para_que = "para identificarmos o seu pedido" if retirada else "para o entregador levar certinho"
     # Botão de saída junto do pedido de texto: a pessoa digita a loja ou, se escolheu o
     # shopping errado, toca e volta — sem precisar descobrir que "voltar" é uma palavra.
     return [botoes(
         f"📍 {ponto.nome} confirmado!\n\n"
-        "Agora me diga o *nome ou número da sua loja*, para o entregador levar certinho.\n"
+        f"Agora me diga o *nome ou número da sua loja*, {para_que}.\n"
         "_Ex.: Loja 105 — Chilli Beans_",
         [{"id": ID_VOLTAR, "titulo": "↩️ Trocar shopping"}],
     )]
@@ -2223,6 +2282,7 @@ def _tela_menu_lojista(sessao, perfil=None) -> list:
     if not cfg.esta_aberta:
         _set_menu(sessao, {})
         return [T(_aviso_fechado(cfg))]
+    aviso_horario = _ajustar_entrega_lojista(sessao, cfg)
     itens = sessao.carrinho_json.get("itens") or []
     _set_menu(sessao, {"quentinha": "quentinha", "sanduiche": "sanduiche", "sopa": "sopa",
                        "bebida": "bebida", "sobremesa": "sobremesa", "fechar": "fechar",
@@ -2245,6 +2305,10 @@ def _tela_menu_lojista(sessao, perfil=None) -> list:
                        "descricao": "Tirar um item do carrinho"})
         linhas.append({"id": ID_RECOMECAR, "titulo": "🔄 Recomeçar pedido",
                        "descricao": "Esvazia o carrinho"})
+    if aviso_horario:
+        cab = f"{aviso_horario}\n\n{cab}"
+    elif sessao.carrinho_json.get("tipo_entrega") == Pedido.TipoEntrega.RETIRADA:
+        cab = f"🏬 Pedido para *retirar no restaurante*.\n\n{cab}"
     return [lista(cab + "O que você deseja?", "Ver opções", linhas)]
 
 

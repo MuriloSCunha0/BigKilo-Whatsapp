@@ -17,6 +17,46 @@ def _moeda(valor) -> str:
     return f"R$ {valor:.2f}".replace(".", ",")
 
 
+# --------------------------------------------------------------------------
+# Quentinha do lojista: a comanda dizia só "1x Linguiça de Churrasco (Salada
+# Verde)". Quem já conhecia a casa sabia que vai arroz, feijão e farofa; um
+# funcionário novo montou só a proteína e a salada (26/11). Agora sai completa.
+def _e_quentinha(item) -> bool:
+    from cardapio.models import Categoria
+
+    cat = getattr(item.produto, "categoria", None)
+    return bool(cat and cat.tipo == Categoria.Tipo.QUENTINHA)
+
+
+def _acompanhamento_padrao(cfg) -> str:
+    """'arroz, feijão, farofa e salada' → 'Arroz, feijão e farofa' (a salada vem à parte)."""
+    import re
+
+    texto = (cfg.quentinha_inclui or "arroz, feijão e farofa").strip()
+    texto = re.sub(r"(\s*,\s*|\s+e\s+)salada\b.*$", "", texto, flags=re.I).strip(" ,")
+    partes = [p.strip() for p in re.split(r"\s*,\s*|\s+e\s+", texto) if p.strip()]
+    if not partes:
+        return ""
+    junto = partes[0] if len(partes) == 1 else ", ".join(partes[:-1]) + " e " + partes[-1]
+    return junto[:1].upper() + junto[1:]
+
+
+def _linhas_quentinha(item, cfg) -> list:
+    salada = (item.variacao or "").strip()
+    linhas = [f"{item.quantidade}x QUENTINHA", f"   Proteína: {item.produto.nome}"]
+    padrao = _acompanhamento_padrao(cfg)
+    if padrao:
+        linhas.append(f"   + {padrao}")
+    if not salada or salada.lower() == "sem salada":
+        linhas.append("   + SEM SALADA")
+    else:
+        linhas.append(f"   + Salada: {salada}")
+    if item.observacoes:
+        linhas.append(f"   obs: {item.observacoes}")
+    linhas.append("   " + _moeda(item.subtotal).rjust(LARGURA - 3))
+    return linhas
+
+
 def gerar_comanda_texto(pedido: Pedido) -> str:
     cfg = ConfiguracaoLoja.get()
     linhas = [LINHA, _centro(cfg.nome_loja.upper()), _centro(cfg.slogan), LINHA]
@@ -36,9 +76,16 @@ def gerar_comanda_texto(pedido: Pedido) -> str:
     if pedido.canal == Pedido.Canal.LOJISTA:
         linhas.append(LINHA)
         linhas.append(_centro("*** LOJISTA ***"))
+        if pedido.tipo_entrega == Pedido.TipoEntrega.RETIRADA:
+            # Depois do horário de entrega nos shoppings o lojista vem buscar.
+            linhas.append(_centro(">>> RETIRADA NA LOJA <<<"))
+            linhas.append(_centro("NAO ENTREGAR - LOJISTA VEM BUSCAR"))
         linhas.append(f"Local: {pedido.ponto_lojista.nome if pedido.ponto_lojista else '-'}")
         linhas.append(f"Loja:  {pedido.loja_lojista or '-'}")
         linhas.append(LINHA)
+    elif pedido.tipo_entrega == Pedido.TipoEntrega.RETIRADA:
+        linhas.append("RETIRADA NA LOJA")
+        linhas.append(SUBLINHA)
     elif pedido.endereco_entrega:
         linhas.append("ENTREGA:")
         linhas.append(pedido.endereco_entrega)
@@ -47,7 +94,10 @@ def gerar_comanda_texto(pedido: Pedido) -> str:
         linhas.append(SUBLINHA)
 
     linhas.append("ITENS:")
-    for item in pedido.itens.all():
+    for item in pedido.itens.select_related("produto__categoria"):
+        if _e_quentinha(item):
+            linhas.extend(_linhas_quentinha(item, cfg))
+            continue
         if item.modo == ItemPedido.Modo.FIXO:
             var = f" ({item.variacao})" if item.variacao else ""
             titulo = f"{item.quantidade}x {item.produto.nome}{var}"
