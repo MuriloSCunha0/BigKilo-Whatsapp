@@ -307,6 +307,24 @@ class ConfiguracaoLoja(models.Model):
         return self.ceia_natal_ate is None or timezone.localdate() <= self.ceia_natal_ate
 
     @property
+    def encomenda_comum_oculta(self) -> bool:
+        """"Encomenda outro dia" fora do menu na temporada de Natal e Ano Novo.
+
+        Em 12/2026 clientes tocavam nela achando que era a encomenda da Ceia. O
+        restaurante pediu para tirar até o Ano Novo: some enquanto a Ceia estiver
+        ligada e volta sozinha em 02/01, sem ninguém precisar lembrar de religar.
+        """
+        from datetime import date as _date
+
+        if not self.ceia_natal_ativa:
+            return False
+        ate = self.ceia_natal_ate
+        if ate is None:
+            return True
+        ano = ate.year + 1 if ate.month >= 7 else ate.year
+        return timezone.localdate() < _date(ano, 1, 2)
+
+    @property
     def esta_aberta(self) -> bool:
         agora = timezone.localtime()
         if self.dias_funcionamento and agora.weekday() not in self.dias_funcionamento:

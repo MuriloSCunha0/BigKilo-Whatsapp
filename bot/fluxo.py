@@ -361,20 +361,27 @@ def _tela_menu(sessao, perfil=None) -> list:
                 natal = [{"id": ID_NATAL, "titulo": mensagem("BTN_MENU_NATAL", cliente, perfil),
                           **({"descricao": f"Encomendas até {cfg.ceia_natal_ate:%d/%m}"}
                              if cfg.ceia_natal_ate else {})}]
+            # Na temporada de Natal e Ano Novo a encomenda comum sai do menu: os
+            # clientes confundiam com a da Ceia. Volta sozinha em 02/01.
+            outro_dia = ([] if cfg.encomenda_comum_oculta else
+                         [{"id": "3", "titulo": mensagem("BTN_MENU_ENCOMENDA", cliente, perfil)}])
             linhas = [
                 {"id": "1", "titulo": mensagem("BTN_MENU_REFEICAO", cliente, perfil)},
                 {"id": "2", "titulo": mensagem("BTN_MENU_GRANDES", cliente, perfil)},
                 *natal,
                 {"id": "4", "titulo": mensagem("BTN_MENU_SANDUICHES", cliente, perfil)},
                 {"id": "5", "titulo": mensagem("BTN_MENU_SOPAS", cliente, perfil)},
-                {"id": "3", "titulo": mensagem("BTN_MENU_ENCOMENDA", cliente, perfil)},
+                *outro_dia,
             ]
             if not cfg.esta_aberta:
                 # Fechado não sai comida hoje, mas reservar a Ceia e encomendar, sim.
-                linhas = natal + [
-                    {"id": "3", "titulo": mensagem("BTN_MENU_ENCOMENDA", cliente, perfil)},
-                ]
-        
+                linhas = natal + outro_dia
+                if not linhas:
+                    # Entre o fim da Ceia (22/12) e 01/01, fechado não sobra opção: uma
+                    # lista vazia o WhatsApp recusa, e o cliente não receberia nada.
+                    return [T(f"{cab}{_aviso_fechado(cfg)}\n\nAssim que abrirmos, é só mandar "
+                              "um *oi* que a gente te atende! 😊")]
+
     # Com itens no carrinho o cliente precisa de uma saída TOCÁVEL para largar o
     # pedido — antes só existia a palavra "cancelar" digitada, que ninguém achava.
     if itens:
@@ -699,6 +706,10 @@ def _com_aviso(avisos: list, tela: list) -> list:
         return tela
     for i, m in enumerate(tela):
         if isinstance(m, dict) and m.get("corpo"):
+            # A tela já traz o aviso (ex.: "estamos fechados"): não repete.
+            avisos = [a for a in avisos if a not in m["corpo"]]
+            if not avisos:
+                return tela
             tela = list(tela)
             tela[i] = dict(m)
             tela[i]["corpo"] = "\n".join(avisos) + "\n\n" + m["corpo"]
@@ -1687,6 +1698,15 @@ def _core_fluxo(telefone: str, texto: str, nome: str, perfil_id=None) -> dict:
         loja_fechada = not cfg.esta_aberta
         # Opção 3 (Encomenda): NÃO agenda pelo bot. Avisa que um atendente vai falar
         # com o cliente e encerra a conversa. Se ele mandar outra mensagem, o bot reinicia.
+        if cfg.encomenda_comum_oculta and (low == "3" or "encomend" in _normalizar(low)):
+            # Botão antigo de "Encomenda outro dia" (ou "3" digitado) com a opção fora
+            # do ar: mostra o menu de agora, apontando para a encomenda de Natal.
+            nota = ("🎄 Neste fim de ano, as encomendas são pela opção *Natal e Ano Novo*, aqui no menu."
+                    if cfg.ceia_aberta else
+                    "As encomendas para outro dia voltam a partir de 02/01. 🙂")
+            out["mensagens"] = _com_aviso([nota], _tela_menu(sessao, perfil))
+            sessao.save()
+            return out
         if low == "3":
             aviso = mensagem("ENCOMENDA_CONTATO", _cliente(sessao), perfil=perfil)
             sessao.estado_atual = SessaoBot.Estado.MENU_PRINCIPAL
@@ -1713,9 +1733,7 @@ def _core_fluxo(telefone: str, texto: str, nome: str, perfil_id=None) -> dict:
         # Pedido para HOJE fica barrado quando a loja está fechada (encomenda passa).
         imediato = low in {"1", "2", "fechar", "finalizar"} or low in MENU_CATEGORIAS
         if imediato and loja_fechada and not encomenda:
-            out["mensagens"] = [
-                _aviso_fechado(cfg)
-            ] + _tela_menu(sessao)
+            out["mensagens"] = _com_aviso([_aviso_fechado(cfg)], _tela_menu(sessao))
             sessao.save()
             return out
         if imediato and not cep_ok and not encomenda:
